@@ -12,3 +12,8 @@ scalacOptions ++= Seq(
   "-deprecation",
   "-feature"
 )
+
+// форкаем JVM при run — иначе sbt сам читает stdin и наша программа
+// не получает пайпнутый ввод
+Compile / run / fork := true
+Compile / run / connectInput := true
