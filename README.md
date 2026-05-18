@@ -1,8 +1,4 @@
-# ФП Лаба 2 — Робот на сетке (Tagless Final)
-
-Та же предметная область что и в лабе 1 (вариант 3 — робот на сетке),
-но полностью на **Tagless Final** с использованием **Cats** + **Cats Effect 3**.
-Никаких своих монад.
+# ЛР2: Tagless Final — Вариант 3. Робот на сетке
 
 ## Запуск
 
@@ -10,75 +6,102 @@
 sbt run
 ```
 
-## Структура
+Требования: JDK 17+, sbt 1.9+.
+
+---
+
+## Структура проекта
 
 ```
-src/main/scala/
-  domain/Types.scala                    — чистый домен, без F
-  algebra/
-    Console.scala                        — БЕЗ F (concrete IO)
-    Logger.scala                         — С F[_] (классический TF)
-    ConfigProvider.scala                 — НЕСТАБИЛЬНЫЙ (path-dependent F)
-    RobotEngine.scala                    — С F[_] (классический TF)
-  menu/Menu.scala                        — данные, generic over F[_]
-  interpreter/
-    LiveConsole.scala
-    LiveLogger.scala
-    LiveConfigProvider.scala
-    LiveRobotEngine.scala
-  scenario/Main.scala                    — IOApp, конкретный IO
+src/main/scala/robotgrid/
+├── Domain.scala              # доменные типы: Pos, Direction, Item, RobotConfig, RobotState
+├── Monad.scala               # собственный минимальный Monad[F[_]] + extension-синтаксис
+├── AppF.scala                # type AppF[A] = RobotState => (RobotState, A) + given Monad[AppF]
+├── RobotError.scala          # enum ошибок + тайпклассы-конструкторы
+├── Menu.scala                # MenuLeaf[F], MenuTreeNode[F], UserInteraction[F]
+├── Program.scala             # бизнес-логика, полиморфна над F[_]
+├── Main.scala                # точка входа: сборка + конкретизация F = AppF
+├── algebras/
+│   ├── ConfigAlgebra.scala   # Reader-алгебра: размеры, стены, стоимости
+│   ├── StateAlgebra.scala    # State-алгебра: позиция, энергия, инвентарь
+│   ├── LogAlgebra.scala      # Writer-алгебра: накопление и слив лога
+│   └── ConsoleAlgebra.scala  # IO-алгебра: ввод-вывод
+└── interpreters/
+    ├── Interpreters.scala    # сборка Algebras
+    ├── ConfigInterpreter.scala
+    ├── StateInterpreter.scala
+    ├── LogInterpreter.scala
+    └── ConsoleInterpreter.scala
 ```
 
-## Три стиля Tagless Final, обоснованно
+---
 
-### 1. `Console` — без F (`trait Console { def readLine: IO[String] }`)
+## Три варианта Tagless Final и где они применены
 
-Это граница с миром: stdin/stdout. Программа в самом конце коммитится
-в `cats.effect.IO` через `IOApp`, абстрагировать на этом уровне — лишняя
-церемония. Тестировать ввод-вывод через мок-консоль здесь не нужно,
-поэтому полиморфизм по F не даёт никакой выгоды.
-
-### 2. `Logger`, `RobotEngine` — c `F[_]` (классический TF)
-
-Классическая форма с параметром `F[_]`. Эти алгебры:
-
-- используются из множества мест и должны композироваться через `Monad`/`FlatMap`;
-- имеют тривиальную in-memory имплементацию для тестов
-  (Logger → Vector в Ref, RobotEngine → State-моделирование);
-- не привязаны к конкретному рантайму.
-
-Параметрическая F здесь даёт максимум гибкости.
-
-### 3. `ConfigProvider` — нестабильный F (path-dependent type member)
+### 1. С `F[_]` — полиморфизм над эффектом (`Program.scala`)
 
 ```scala
-trait ConfigProvider:
-  type F[_]                             // F — тип-член, не параметр
-  def cfg: F[Config]
-  def canMove(pos: Pos, dir: Direction): F[Boolean]
-  ...
-
-object ConfigProvider:
-  type Aux[G[_]] = ConfigProvider { type F[X] = G[X] }
+def moveFlow[F[_]](dir: Direction)(using
+  cfg:     ConfigAlgebra[F],
+  state:   StateAlgebra[F],
+  log:     LogAlgebra[F],
+  console: ConsoleAlgebra[F],
+)(using Monad[F]): F[Unit]
 ```
 
-`ConfigProvider` — самодостаточный модуль. Его эффект определяется при
-создании (`LiveConfigProvider.make[G]`) и **инкапсулирован внутри**:
-внешний код не обязан тащить параметр F через свои сигнатуры, он просто
-работает с `cp.F[A]`. Когда композиция с конкретным эффектом всё-таки
-нужна (например в `LiveRobotEngine`), используется рефайнмент `Aux[G]`,
-который раскрывает связь `cp.F = G`.
+Функции `Program` не знают, что такое `AppF`. Они работают с любым `F`,
+у которого есть `Monad[F]` и нужные алгебры. В тестах можно подставить
+другой интерпретер без изменения бизнес-логики.
 
-Это типичный паттерн модульного DI: компонент сам владеет своим эффектом.
+### 2. Без монадных трансформеров (`AppF.scala`)
 
-## Соответствие требованиям лабы
+Вместо стека `StateT[WriterT[ReaderT[IO, Env, *], Log, *], State, *]` —
+один type alias:
 
-| Требование лабы (вариант 3) | Реализация в TF                                              |
-|-----------------------------|--------------------------------------------------------------|
-| Reader: `canMove`, `energyCost`, `isBlocked`, `insideGrid` | алгебра `ConfigProvider`              |
-| Writer: лог шагов, неудач, подбора, энергии                 | алгебра `Logger`                     |
-| State: позиция, энергия, инвентарь, карта, переходы         | алгебра `RobotEngine` поверх `Ref`   |
-| IO: команды up/down/left/right/pick/recharge/exit          | `Console` + меню как данные          |
+```scala
+type AppF[A] = RobotState => (RobotState, A)
+```
 
-Меню реализовано как дерево `Menu`/`MenuItem`/`MenuAction`, диспатчер
-один и не знает о конкретных командах (OCP).
+Конфиг хранится замыканием в `ConfigInterpreter`, лог хранится в поле
+`logs: List[String]` внутри `RobotState`. Reader/Writer/State из лабы 1
+свёрнуты в одну State-монаду без трансформеров.
+
+### 3. С нестабильными эффектами (`ConsoleInterpreter`, `Program.menu`)
+
+`ConsoleAlgebra[F]` изолирует нестабильные (volatile) эффекты ввода-вывода.
+`scala.io.StdIn.readLine()` — каждый вызов даёт новый результат. `Program.menu`
+использует её через алгебру, не зная о `AppF` напрямую.
+
+---
+
+## Параметры робота (RobotConfig.default)
+
+| Параметр        | Значение                          |
+|-----------------|-----------------------------------|
+| Размер поля     | 5×5                               |
+| Стены           | (2,2), (1,3)                      |
+| Энергия за шаг  | 5                                 |
+| Энергия за подбор | 3                               |
+| Максимум энергии | 50                               |
+| Стартовая энергия | 30                              |
+
+## Карта
+
+```
+. * . . .    (0,0) — старт робота R
+. . . . .    *     — предметы: ключ(1,0), монета(3,1), кристалл(0,4)
+. . X . .    X     — стены: (2,2) и (1,3)
+. X . . .
+* . . . .
+```
+
+## Меню
+
+```
+=== Робот: pos=(0,0) | энергия=30 | собрано=0 ===
+  1) Движение          → подменю (Вверх / Вниз / Влево / Вправо)
+  2) Предметы          → подменю (Подобрать / Бросить)
+  3) Зарядка
+  4) Показать карту
+  0) Выход
+```
